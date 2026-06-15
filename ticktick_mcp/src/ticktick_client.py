@@ -28,6 +28,9 @@ class TickTickClient:
             
         self.base_url = os.getenv("TICKTICK_BASE_URL") or "https://api.ticktick.com/open/v1"
         self.token_url = os.getenv("TICKTICK_TOKEN_URL") or "https://ticktick.com/oauth/token"
+        # The Inbox is a special project that is NOT returned by GET /project.
+        # Its id (format "inbox<number>") can be provided via env or auto-discovered.
+        self.inbox_id = os.getenv("TICKTICK_INBOX_ID")
         self.headers = {
             "Authorization": f"Bearer {self.access_token}",
             "Content-Type": "application/json",
@@ -227,15 +230,16 @@ class TickTickClient:
         """Gets a specific task by project ID and task ID."""
         return self._make_request("GET", f"/project/{project_id}/task/{task_id}")
     
-    def create_task(self, title: str, project_id: str, content: str = None, 
-                   start_date: str = None, due_date: str = None, 
+    def create_task(self, title: str, project_id: str = None, content: str = None,
+                   start_date: str = None, due_date: str = None,
                    priority: int = 0, is_all_day: bool = False) -> Dict:
-        """Creates a new task."""
+        """Creates a new task. If project_id is omitted, the task goes to the Inbox."""
         data = {
-            "title": title,
-            "projectId": project_id
+            "title": title
         }
-        
+        if project_id:
+            data["projectId"] = project_id
+
         if content:
             data["content"] = content
         if start_date:
@@ -246,8 +250,53 @@ class TickTickClient:
             data["priority"] = priority
         if is_all_day is not None:
             data["isAllDay"] = is_all_day
-            
-        return self._make_request("POST", "/task", data)
+
+        result = self._make_request("POST", "/task", data)
+
+        # When a task is created without a project_id it lands in the Inbox.
+        # The response carries the Inbox's projectId, so cache it for later reads.
+        if not project_id and isinstance(result, dict) and result.get("projectId"):
+            self.inbox_id = result["projectId"]
+
+        return result
+
+    def get_inbox_id(self) -> Optional[str]:
+        """
+        Resolve the Inbox project id.
+
+        The Inbox is not returned by GET /project, so we resolve it in this order:
+        1. A cached value (from env TICKTICK_INBOX_ID or a previous inbox task creation).
+        2. Auto-discovery: create a throwaway task without a project_id (which lands in
+           the Inbox), read its projectId, then delete the throwaway task.
+
+        Returns the inbox id string, or None if it could not be determined.
+        """
+        if self.inbox_id:
+            return self.inbox_id
+
+        # Auto-discover via a short-lived probe task.
+        probe = self.create_task(title="[ticktick-mcp] inbox probe")
+        if not isinstance(probe, dict) or "error" in probe or not probe.get("projectId"):
+            logger.warning(f"Could not auto-discover inbox id: {probe}")
+            return None
+
+        inbox_id = probe["projectId"]
+        self.inbox_id = inbox_id
+
+        # Clean up the probe task so it does not clutter the user's Inbox.
+        probe_id = probe.get("id")
+        if probe_id:
+            self.delete_task(inbox_id, probe_id)
+
+        return inbox_id
+
+    def get_inbox_tasks(self) -> Dict:
+        """Gets the Inbox project together with its tasks."""
+        inbox_id = self.get_inbox_id()
+        if not inbox_id:
+            return {"error": "Could not determine the Inbox id. Set TICKTICK_INBOX_ID "
+                             "or create an inbox task first."}
+        return self.get_project_with_data(inbox_id)
     
     def update_task(self, task_id: str, project_id: str, title: str = None, 
                    content: str = None, priority: int = None, 
@@ -270,7 +319,7 @@ class TickTickClient:
             data["dueDate"] = due_date
             
         return self._make_request("POST", f"/task/{task_id}", data)
-    
+
     def complete_task(self, project_id: str, task_id: str) -> Dict:
         """Marks a task as complete."""
         return self._make_request("POST", f"/project/{project_id}/task/{task_id}/complete")
