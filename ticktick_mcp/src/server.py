@@ -189,6 +189,38 @@ async def get_project_tasks(project_id: str) -> str:
         return f"Error retrieving project tasks: {str(e)}"
 
 @mcp.tool()
+async def get_inbox_tasks() -> str:
+    """
+    Get all tasks in the TickTick Inbox.
+
+    The Inbox is a special project that is not listed by get_projects, so it is
+    handled separately here. Its id is taken from TICKTICK_INBOX_ID if set,
+    otherwise it is auto-discovered (this may briefly create and delete a probe
+    task in the Inbox).
+    """
+    if not ticktick:
+        if not initialize_client():
+            return "Failed to initialize TickTick client. Please check your API credentials."
+
+    try:
+        project_data = ticktick.get_inbox_tasks()
+        if 'error' in project_data:
+            return f"Error fetching inbox tasks: {project_data['error']}"
+
+        tasks = project_data.get('tasks', [])
+        if not tasks:
+            return "No tasks found in the Inbox."
+
+        result = f"Found {len(tasks)} tasks in the Inbox:\n\n"
+        for i, task in enumerate(tasks, 1):
+            result += f"Task {i}:\n" + format_task(task) + "\n"
+
+        return result
+    except Exception as e:
+        logger.error(f"Error in get_inbox_tasks: {e}")
+        return f"Error retrieving inbox tasks: {str(e)}"
+
+@mcp.tool()
 async def get_task(project_id: str, task_id: str) -> str:
     """
     Get details about a specific task.
@@ -265,6 +297,60 @@ async def create_task(
     except Exception as e:
         logger.error(f"Error in create_task: {e}")
         return f"Error creating task: {str(e)}"
+
+@mcp.tool()
+async def create_inbox_task(
+    title: str,
+    content: str = None,
+    start_date: str = None,
+    due_date: str = None,
+    priority: int = 0
+) -> str:
+    """
+    Create a new task directly in the TickTick Inbox (no project required).
+
+    Args:
+        title: Task title
+        content: Task description/content (optional)
+        start_date: Start date in ISO format YYYY-MM-DDThh:mm:ss+0000 (optional)
+        due_date: Due date in ISO format YYYY-MM-DDThh:mm:ss+0000 (optional)
+        priority: Priority level (0: None, 1: Low, 3: Medium, 5: High) (optional)
+    """
+    if not ticktick:
+        if not initialize_client():
+            return "Failed to initialize TickTick client. Please check your API credentials."
+
+    # Validate priority
+    if priority not in [0, 1, 3, 5]:
+        return "Invalid priority. Must be 0 (None), 1 (Low), 3 (Medium), or 5 (High)."
+
+    try:
+        # Validate dates if provided
+        for date_str, date_name in [(start_date, "start_date"), (due_date, "due_date")]:
+            if date_str:
+                try:
+                    # Try to parse the date to validate it
+                    datetime.fromisoformat(date_str.replace("Z", "+00:00"))
+                except ValueError:
+                    return f"Invalid {date_name} format. Use ISO format: YYYY-MM-DDThh:mm:ss+0000"
+
+        # Omitting project_id routes the task to the Inbox
+        task = ticktick.create_task(
+            title=title,
+            project_id=None,
+            content=content,
+            start_date=start_date,
+            due_date=due_date,
+            priority=priority
+        )
+
+        if 'error' in task:
+            return f"Error creating inbox task: {task['error']}"
+
+        return f"Inbox task created successfully:\n\n" + format_task(task)
+    except Exception as e:
+        logger.error(f"Error in create_inbox_task: {e}")
+        return f"Error creating inbox task: {str(e)}"
 
 @mcp.tool()
 async def update_task(
